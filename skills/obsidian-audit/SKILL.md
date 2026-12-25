@@ -3,7 +3,7 @@ name: obsidian-audit
 description: "Scans Obsidian community plugins for malicious code before they are enabled: remote code loading, vault and credential theft, obfuscation, undisclosed telemetry. Use when the user asks if an Obsidian plugin is safe, or to check every plugin in a vault."
 license: MIT
 compatibility: Python 3.9+, standard library only. Network is needed to scan something that is not on disk.
-allowed-tools: Read Grep Glob Bash(python3 *obsidian-audit/scripts/obsidian_audit.py *)
+allowed-tools: Read Grep Glob Bash(python3 "${CLAUDE_SKILL_DIR}/scripts/obsidian_audit.py" *)
 ---
 
 # Check Obsidian plugins before they run
@@ -34,6 +34,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/obsidian_audit.py" --repo owner/my-plugin  
 `--json` gives machine-readable output, `--verbose` adds context that is not scored. Exit codes: `0` nothing HIGH or
 above, `2` HIGH or CRITICAL found, `1` an error, such as a target that could not be fetched. **`1` is
 not a pass**: say that the scan failed.
+Run the command on its own: a nonzero exit code is shown to you, and an added `; echo $?` only
+triggers a permission prompt.
 
 ## 2. Read and judge
 
@@ -51,5 +53,8 @@ Start with one verdict: **do not use**, **use with care** (name the risk), or **
 (name the exact version scanned). Give file and line for each finding that matters, and one line for
 false positives. Never write "safe": a static scan cannot prove it, and it does not see code fetched
 later or compiled binaries.
+
+If the scan did not run, was denied or failed, the verdict is **not checked**. Say why, give the user the
+command, and do not fill the gap with what you remember about the project.
 
 Suggest Restricted Mode until the findings are resolved.
