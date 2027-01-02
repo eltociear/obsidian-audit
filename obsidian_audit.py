@@ -43,7 +43,49 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "0.2.2"
+_PAD = re.compile(r"(?<=\S)[ \t]{5,}")
+_INDENT = re.compile(r"(?m)^[ \t]{201,}")
+
+
+def _unpad(text):
+    """Shorten long blank runs: padding must not carry a call past the reach of a rule."""
+    return _PAD.sub(" " * 4, _INDENT.sub(lambda m: m.group(0)[:200], text))
+
+
+def _text(data):
+    """Bytes of a source file as text. A BOM left in place hides a file from the JSON and Python
+    parsers, PowerShell and .NET also run UTF-16, and a bare CR ends a line for most languages."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        s = data.decode("utf-16", "replace")
+    else:
+        s = data.decode("utf-8-sig", "replace")
+    return _unpad(s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+_TOKEN = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[\s\S]")
+
+
+def _rx(pattern, flags=0):
+    """re.compile for detection rules, with every open-ended repeat capped. A crafted file of
+    thousands of half-matches ("curl curl curl ...") otherwise costs quadratic time or worse and
+    stalls the scan. Do not use it where a match may be any length, such as comments and strings."""
+    out, opened, atom = [], [], ""
+    for tok in _TOKEN.findall(pattern):
+        if tok in ("*", "+") and atom:
+            most = 300 if atom != "\\s" else 200 if out[-2:-1] == ["^"] else 40    # see _unpad
+            if atom == ")" and any(t[0] == "{" for t in out[start:]):   # a repeat inside a repeat
+                most = 12
+            tok = "{%d,%d}" % (tok == "+", most)
+        elif tok == "(":
+            opened.append(len(out))
+        elif tok == ")":
+            start = opened.pop()
+        atom = tok
+        out.append(tok)
+    return re.compile("".join(out), flags)
+
+
+__version__ = "0.2.3"
 
 RELEASES = "https://raw.githubusercontent.com/obsidianmd/obsidian-releases/HEAD/"
 MAX_FILE = 256000000    # bytes; the largest main.js in the directory is ~128 MB (embedded wasm)
@@ -72,7 +114,7 @@ NEEDLES = {
     "download_execute": ("curl", "wget", "iex", "invoke-expression", "powershell"),
     "remote_code_load": ("eval", "new function"),
     "env_exfil": ("process.env",),
-    "reverse_shell": ("/dev/tcp", "bash -i", "nc ", "ncat", ".pipe("),
+    "reverse_shell": ("/dev/tcp", "bash -i", "nc ", "ncat", ".pipe"),
     "destructive": ("rm ", "rmsync", "rmdirsync", "rimraf"),
     "cryptominer": ("stratum", "coinhive", "cryptonight", "xmrig", "minexmr", "nanopool", "supportxmr"),
     "exfil_host": ("discord", "telegram.org", "hooks.slack", "webhook.site", "pipedream", "requestcatcher",
@@ -106,7 +148,7 @@ NEEDLES = {
 # A pipe-to-shell string is only an attack when it is handed to a process spawner.
 EXEC_NEAR = re.compile(r"(?:\bexec(?:Sync|File|FileSync)?|\bspawn(?:Sync)?)\s*\(|shell\s*:\s*(?:!0|true)|[\"']-c[\"']")
 # javascript-obfuscator "string array" calls with RC4 keys: Pt(1082,"8F&P")
-RC4_CALL = re.compile(r"\b[\w$]{1,3}\(\s{0,4}(?:0x[0-9a-f]{1,8}|\d{2,4})\s{0,4},\s{0,4}[\"'](?=[^\"'\n]{0,3}[^\w\s\"'])[^\"'\\\n]{4}[\"']\s{0,4}\)")
+RC4_CALL = re.compile(r"\b[\w$]{1,3}\s{0,4}\(\s{0,4}(?:0x[0-9a-f]{1,8}|\d{2,4})\s{0,4},\s{0,4}[\"'](?=[^\"'\n]{0,3}[^\w\s\"'])[^\"'\\\n]{4}[\"']\s{0,4}\)")
 RAW_IP_URL = (r"https?://(?!(?:127\.|0\.0\.0\.0|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.|"
               r"1\.1\.1\.1|8\.8\.8\.8|255\.))\d{1,3}(?:\.\d{1,3}){3}[:/]")
 NET_SEND = (r"(?:\brequestUrl\s*\(|\brequest\s*\(\s*\{|\.(?:requestUrl|request|fetch)\s*\)\s*\(|https?\.request\s*\(|https?\.get\s*\(|\bfetch\s*\(|"
@@ -276,7 +318,7 @@ def _bound(rx):
     return rx
 
 
-_COMPILED = [(sev, pg, re.compile(_bound(rx), re.IGNORECASE if pg["id"] not in ("obfuscation",) else 0))
+_COMPILED = [(sev, pg, _rx(_bound(rx), re.IGNORECASE if pg["id"] not in ("obfuscation",) else 0))
              for sev, groups in PATTERNS.items() for pg in groups for rx in pg["regexes"]]
 ONCE_PER_FILE = {"network", "child_process", "node_fs", "outside_vault", "electron", "dynamic_code",
                  "vault_enum", "obfuscation_lite", "tls_off"}
@@ -498,6 +540,7 @@ def _summarise(findings, info, label, manifest=None):
 
 
 def scan(content, label="<text>"):
+    content = _unpad(content)
     findings, info = [], []
     _scan_text(content, label, findings, info)
     return _summarise(findings, info, label)
@@ -524,7 +567,7 @@ def _get(url, timeout=60, tries=4):
 
 def _read_file(p):
     with open(p, "rb") as fh:
-        return fh.read(MAX_FILE).decode("utf-8", "replace")
+        return _text(fh.read(MAX_FILE))
 
 
 def files_from_dir(root):
@@ -538,8 +581,8 @@ def files_from_dir(root):
         try:
             if os.path.getsize(p) > MAX_FILE:
                 continue
-            with open(p, encoding="utf-8", errors="replace") as fh:
-                out[fn] = fh.read()
+            with open(p, "rb") as fh:
+                out[fn] = _text(fh.read())
         except OSError:
             pass
     return out
@@ -562,8 +605,8 @@ def audit_repo(repo, label=None, with_readme=True):
     files = {}
     for fn in ("manifest.json", "main.js"):
         try:
-            files[fn] = _get("https://github.com/%s/releases/latest/download/%s" % (repo, fn),
-                             timeout=120).decode("utf-8", "replace")
+            files[fn] = _text(_get("https://github.com/%s/releases/latest/download/%s" % (repo, fn),
+                             timeout=120))
         except urllib.error.HTTPError as e:
             if fn == "main.js":
                 raise RuntimeError("no main.js in the latest release of %s (HTTP %d)" % (repo, e.code))
@@ -571,7 +614,7 @@ def audit_repo(repo, label=None, with_readme=True):
     if with_readme:
         for name in ("README.md", "readme.md", "Readme.md"):
             try:
-                readme = _get("https://raw.githubusercontent.com/%s/HEAD/%s" % (repo, name), tries=2).decode("utf-8", "replace")
+                readme = _text(_get("https://raw.githubusercontent.com/%s/HEAD/%s" % (repo, name), tries=2))
                 break
             except Exception:
                 continue
